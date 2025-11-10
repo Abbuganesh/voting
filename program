@@ -1,0 +1,216 @@
+import java.security.*;
+import java.security.spec.ECGenParameterSpec;
+import java.time.Instant;
+import java.util.*;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import javafx.application.Application;
+import javafx.scene.Scene;
+import javafx.scene.control.*;
+import javafx.scene.layout.*;
+import javafx.stage.Stage;
+
+public class VotingBlockchainGUI extends Application {
+
+    private Blockchain blockchain = new Blockchain(3);
+    private Map<String, KeyPair> voters = new HashMap<>();
+    private ComboBox<String> voterSelector;
+    private ComboBox<String> candidateSelector;
+    private TextArea outputArea;
+
+    public static void main(String[] args) {
+        launch(args);
+    }
+
+    @Override
+    public void start(Stage primaryStage) throws Exception {
+        // Sample voters and candidates
+        for (int i = 1; i <= 3; i++) {
+            KeyPair kp = generateECKeyPair();
+            String vid = "voter" + i;
+            voters.put(vid, kp);
+            blockchain.registerVoter(vid, kp.getPublic());
+        }
+
+        List<String> candidates = Arrays.asList("Alice", "Bob");
+
+        // UI Elements
+        voterSelector = new ComboBox<>();
+        voterSelector.getItems().addAll(voters.keySet());
+        voterSelector.getSelectionModel().selectFirst();
+
+        candidateSelector = new ComboBox<>();
+        candidateSelector.getItems().addAll(candidates);
+        candidateSelector.getSelectionModel().selectFirst();
+
+        Button voteButton = new Button("Cast Vote");
+        voteButton.setOnAction(e -> castVote());
+
+        Button mineButton = new Button("Mine Pending Votes");
+        mineButton.setOnAction(e -> mineVotes());
+
+        outputArea = new TextArea();
+        outputArea.setEditable(false);
+        outputArea.setPrefHeight(300);
+
+        VBox vbox = new VBox(10, new Label("Select Voter:"), voterSelector,
+                new Label("Select Candidate:"), candidateSelector,
+                voteButton, mineButton, outputArea);
+        vbox.setPadding(new javafx.geometry.Insets(10));
+
+        primaryStage.setTitle("Blockchain Voting GUI");
+        primaryStage.setScene(new Scene(vbox, 400, 500));
+        primaryStage.show();
+    }
+
+    private void castVote() {
+        try {
+            String voterId = voterSelector.getValue();
+            String candidateId = candidateSelector.getValue();
+            VoteTransaction tx = new VoteTransaction(voterId, candidateId);
+            tx.sign(voters.get(voterId).getPrivate());
+            boolean accepted = blockchain.submitVote(tx);
+            if (accepted) outputArea.appendText("Vote accepted: " + voterId + " -> " + candidateId + "\n");
+            else outputArea.appendText("Vote rejected for voter: " + voterId + "\n");
+        } catch (Exception e) {
+            outputArea.appendText("Error: " + e.getMessage() + "\n");
+        }
+    }
+
+    private void mineVotes() {
+        blockchain.minePending();
+        outputArea.appendText("Pending votes mined. Current tally:\n" + blockchain.tallyVotes() + "\n");
+    }
+
+    // ------------------- Helpers -------------------
+
+    static KeyPair generateECKeyPair() throws Exception {
+        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("EC");
+        ECGenParameterSpec ecSpec = new ECGenParameterSpec("secp256r1");
+        keyGen.initialize(ecSpec, new SecureRandom());
+        return keyGen.generateKeyPair();
+    }
+
+    static String sha256Hex(String input) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : hash) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    // ------------------- Blockchain Classes -------------------
+
+    static class VoteTransaction {
+        final String voterId;
+        final String candidateId;
+        final long timestamp;
+        String signatureBase64;
+
+        VoteTransaction(String voterId, String candidateId) {
+            this.voterId = voterId;
+            this.candidateId = candidateId;
+            this.timestamp = Instant.now().toEpochMilli();
+        }
+
+        String getPayload() {
+            return voterId + "|" + candidateId + "|" + timestamp;
+        }
+
+        void sign(PrivateKey privateKey) throws Exception {
+            Signature sig = Signature.getInstance("SHA256withECDSA");
+            sig.initSign(privateKey);
+            sig.update(getPayload().getBytes(StandardCharsets.UTF_8));
+            this.signatureBase64 = Base64.getEncoder().encodeToString(sig.sign());
+        }
+
+        boolean verify(PublicKey publicKey) throws Exception {
+            Signature sig = Signature.getInstance("SHA256withECDSA");
+            sig.initVerify(publicKey);
+            sig.update(getPayload().getBytes(StandardCharsets.UTF_8));
+            return sig.verify(Base64.getDecoder().decode(signatureBase64));
+        }
+    }
+
+    static class Block {
+        final int index;
+        final long timestamp;
+        final List<VoteTransaction> transactions;
+        final String previousHash;
+        long nonce;
+        String hash;
+
+        Block(int index, List<VoteTransaction> transactions, String previousHash) {
+            this.index = index;
+            this.timestamp = Instant.now().toEpochMilli();
+            this.transactions = new ArrayList<>(transactions);
+            this.previousHash = previousHash;
+            this.hash = calculateHash();
+        }
+
+        String calculateHash() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(index).append(timestamp).append(previousHash).append(nonce);
+            for (VoteTransaction tx : transactions)
+                sb.append(tx.getPayload()).append(tx.signatureBase64);
+            return sha256Hex(sb.toString());
+        }
+
+        void mineBlock(int difficulty) {
+            String target = new String(new char[difficulty]).replace('\0', '0');
+            while (!hash.startsWith(target)) {
+                nonce++;
+                hash = calculateHash();
+            }
+        }
+    }
+
+    static class Blockchain {
+        final List<Block> chain = new ArrayList<>();
+        final List<VoteTransaction> pending = new ArrayList<>();
+        final Map<String, PublicKey> voters = new HashMap<>();
+        final Set<String> voted = new HashSet<>();
+        final int difficulty;
+
+        Blockchain(int difficulty) {
+            this.difficulty = difficulty;
+            Block genesis = new Block(0, new ArrayList<>(), "0");
+            genesis.mineBlock(difficulty);
+            chain.add(genesis);
+        }
+
+        void registerVoter(String id, PublicKey key) {
+            voters.put(id, key);
+        }
+
+        boolean submitVote(VoteTransaction tx) throws Exception {
+            if (!voters.containsKey(tx.voterId)) return false;
+            if (voted.contains(tx.voterId)) return false;
+            if (!tx.verify(voters.get(tx.voterId))) return false;
+            pending.add(tx);
+            return true;
+        }
+
+        void minePending() {
+            if (pending.isEmpty()) return;
+            Block block = new Block(chain.size(), new ArrayList<>(pending), chain.get(chain.size() - 1).hash);
+            block.mineBlock(difficulty);
+            chain.add(block);
+            for (VoteTransaction tx : pending) voted.add(tx.voterId);
+            pending.clear();
+        }
+
+        Map<String, Integer> tallyVotes() {
+            Map<String, Integer> tally = new HashMap<>();
+            for (int i = 1; i < chain.size(); i++) {
+                for (VoteTransaction tx : chain.get(i).transactions)
+                    tally.put(tx.candidateId, tally.getOrDefault(tx.candidateId, 0) + 1);
+            }
+            return tally;
+        }
+    }
+}
